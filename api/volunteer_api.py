@@ -1,7 +1,7 @@
 import requests
 import os
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -11,6 +11,11 @@ load_dotenv()
 API_KEY = os.getenv("PUBLIC_API_KEY")
 
 STATUS = {"1": "모집대기", "2": "모집중", "3": "모집완료"}
+MAX_PAGES = 30  # 100개씩 30페이지 = 최대 3000개 확인
+
+
+def today_kst():
+    return datetime.now(timezone(timedelta(hours=9))).date()
 
 
 def to_date(text):
@@ -49,8 +54,9 @@ def get_volunteer_posts():
     prepare_table(cur)
     conn.commit()
 
+    today = today_kst()
     saved = 0
-    for page in range(1, 6):
+    for page in range(1, MAX_PAGES + 1):
         try:
             params = {"serviceKey": API_KEY, "numOfRows": "100", "pageNo": str(page), "schSign": "1"}
             response = requests.get(url, params=params, timeout=15)
@@ -59,6 +65,16 @@ def get_volunteer_posts():
             if not items:
                 break
             for item in items:
+                notice_end = to_date(item.findtext('noticeEndde'))
+                status = STATUS.get((item.findtext('progrmSttusSe') or "").strip(), "")
+                # 1365는 마감 임박 순으로 줘서 앞쪽은 오늘 마감 공고가 대부분.
+                # 오늘 마감·모집완료·청소년 전용(성인 불가) 공고는 저장하지 않음
+                if notice_end is None or notice_end <= today:
+                    continue
+                if status == "모집완료":
+                    continue
+                if (item.findtext('adultPosblAt') or "").strip() == "N":
+                    continue
                 cur.execute("""
                     INSERT INTO volunteer_posts
                         (title, organization, region, apply_url, source,
@@ -80,10 +96,10 @@ def get_volunteer_posts():
                     item.findtext('url'),
                     to_date(item.findtext('progrmBgnde')),
                     to_date(item.findtext('progrmEndde')),
-                    to_date(item.findtext('noticeEndde')),
+                    notice_end,
                     to_hour(item.findtext('actBeginTm')),
                     to_hour(item.findtext('actEndTm')),
-                    STATUS.get((item.findtext('progrmSttusSe') or "").strip(), ""),
+                    status,
                 ))
                 saved += 1
             conn.commit()
@@ -96,8 +112,8 @@ def get_volunteer_posts():
     if saved > 0:
         cur.execute("""
             DELETE FROM volunteer_posts
-            WHERE COALESCE(notice_end, end_date) IS NULL
-               OR COALESCE(notice_end, end_date) < (now() AT TIME ZONE 'Asia/Seoul')::date
+            WHERE notice_end IS NULL
+               OR notice_end <= (now() AT TIME ZONE 'Asia/Seoul')::date
         """)
         print(f"봉사 공고 {saved}개 저장, 지난 공고 {cur.rowcount}개 삭제")
         conn.commit()
