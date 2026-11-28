@@ -79,18 +79,29 @@ def _cache_set(key, result):
 
 def _ask_ai(user, candidates, limit):
     lines = [
-        f"{c['id']} | {c['name']} | {(c['description'] or '')[:80]} | 지역: {c['target_region'] or '전국'}"
+        f"{c['id']} | {c['name']} | {(c['description'] or '')[:120]} | 지역: {c['target_region'] or '전국'}"
         for c in candidates
     ]
     prompt = (
-        "너는 한국 청년에게 정부 지원금을 추천하는 도우미야.\n"
-        f"사용자: 만 {user['age']}세, 거주지 {user['region']}, "
-        f"소득 {user['income']}분위, 대학교 {user['year']}학년.\n\n"
-        "아래 후보 중 이 사용자가 실제로 신청할 수 있을 가능성이 높은 것만 골라.\n"
-        "다른 지역 주민만 받을 수 있는 지원금은 고르지 마.\n"
-        f"최대 {limit}개를 적합한 순서대로 고르고, 각각 왜 맞는지 25자 이내 한국어 한 문장으로 써.\n"
+        "너는 한국 청년에게 정부 지원금을 추천하는 복지 상담사야.\n\n"
+        "[사용자]\n"
+        f"- 나이: 만 {user['age']}세\n"
+        f"- 거주지: {user['region']}\n"
+        f"- 소득: {user['income']}분위 (1분위가 가장 낮음)\n"
+        f"- 대학교 {user['year']}학년 재학 중\n\n"
+        "[고르는 규칙]\n"
+        "1. 이름이나 설명에 특정 시·군·구가 적혀 있고, 그곳이 사용자 거주지와 다르면 절대 고르지 마.\n"
+        "2. 나이, 소득, 대학생 여부가 맞을 가능성이 높은 것을 우선해.\n"
+        "3. 대학생에게 당장 도움 되는 것(등록금, 주거, 생활비, 취업 준비)을 앞에 둬.\n"
+        "4. 확신이 없으면 고르지 마. 개수를 억지로 채우지 마.\n\n"
+        "[이유 쓰는 법]\n"
+        "- 25~40자 한국어 한 문장.\n"
+        "- 지원금 이름을 그대로 반복하지 말고, 이 사용자의 조건(나이, 지역, 학년, 소득) 중 무엇이 맞는지 구체적으로 써.\n"
+        "- 좋은 예: \"충남 거주 대학생이라 월세 이자 부담을 줄일 수 있어요\"\n"
+        "- 나쁜 예: \"청년 주거비 지원\"\n\n"
+        f"최대 {limit}개를 적합한 순서대로 골라.\n"
         '반드시 JSON으로만 답해: {"items": [{"id": 숫자, "reason": "이유"}]}\n\n'
-        "후보 (id | 이름 | 설명 | 지역):\n" + "\n".join(lines)
+        "[후보] (id | 이름 | 설명 | 지역)\n" + "\n".join(lines)
     )
     if GROQ_API_KEY:
         res = requests.post(
@@ -124,7 +135,7 @@ def _ask_ai(user, candidates, limit):
 
 
 def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
-    key = f"{region}|{age}|{income}|{year}|{limit}"
+    key = f"v2|{region}|{age}|{income}|{year}|{limit}"  # v2: 프롬프트 바뀌면 숫자 올리기
 
     # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
     try:
@@ -149,7 +160,7 @@ def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
         for p in picks:
             c = by_id.get(int(p.get("id", -1)))
             if c and c not in data:
-                data.append(dict(c, reason=str(p.get("reason", ""))[:60]))
+                data.append(dict(c, reason=str(p.get("reason", ""))[:80]))
         if not data:
             return fallback
         result = {"ai": True, "data": data[:limit]}
