@@ -8,9 +8,11 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from database import get_connection
 
 load_dotenv()
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-# 모델은 Render 환경변수 OPENAI_MODEL로 바꿀 수 있음
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
+# Render 환경변수에 GROQ_API_KEY가 있으면 Groq, 없고 GEMINI_API_KEY가 있으면 Gemini 사용
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 
 def region_keywords(region: str):
@@ -75,7 +77,7 @@ def _cache_set(key, result):
     conn.close()
 
 
-def _ask_openai(user, candidates, limit):
+def _ask_ai(user, candidates, limit):
     lines = [
         f"{c['id']} | {c['name']} | {(c['description'] or '')[:80]} | 지역: {c['target_region'] or '전국'}"
         for c in candidates
@@ -90,18 +92,34 @@ def _ask_openai(user, candidates, limit):
         '반드시 JSON으로만 답해: {"items": [{"id": 숫자, "reason": "이유"}]}\n\n'
         "후보 (id | 이름 | 설명 | 지역):\n" + "\n".join(lines)
     )
+    if GROQ_API_KEY:
+        res = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            json={
+                "model": GROQ_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "response_format": {"type": "json_object"},
+            },
+            timeout=40,
+        )
+        if res.status_code != 200:
+            raise Exception(f"Groq {res.status_code}: {res.text[:300]}")
+        text = res.json()["choices"][0]["message"]["content"]
+        return json.loads(text).get("items", [])
+
     res = requests.post(
-        "https://api.openai.com/v1/chat/completions",
-        headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI_API_KEY},
         json={
-            "model": OPENAI_MODEL,
-            "messages": [{"role": "user", "content": prompt}],
-            "response_format": {"type": "json_object"},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
         },
         timeout=40,
     )
-    res.raise_for_status()
-    text = res.json()["choices"][0]["message"]["content"]
+    if res.status_code != 200:
+        raise Exception(f"Gemini {res.status_code}: {res.text[:300]}")
+    text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
     return json.loads(text).get("items", [])
 
 
@@ -119,13 +137,13 @@ def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
     candidates = rule_candidates(region, age, 30)
     fallback = {"ai": False, "data": [dict(c, reason="") for c in candidates[:limit]]}
 
-    if not OPENAI_API_KEY:
+    if not (GROQ_API_KEY or GEMINI_API_KEY):
         return fallback
 
     # 2) AI에게 후보 30개 중에서 고르게 함
     try:
         user = {"region": region, "age": age, "income": income, "year": year}
-        picks = _ask_openai(user, candidates, limit)
+        picks = _ask_ai(user, candidates, limit)
         by_id = {c["id"]: c for c in candidates}
         data = []
         for p in picks:
