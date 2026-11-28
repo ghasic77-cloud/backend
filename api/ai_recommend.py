@@ -97,6 +97,15 @@ def is_other_region(row, region: str):
     return False  # 지역 언급 없음 = 전국 대상으로 봄
 
 
+# 대학생보다는 직장인·창업자에게 맞는 지원금 (뒤로 보냄)
+NOT_STUDENT_WORDS = ["노동자", "근로자", "재직", "직장인", "창업", "사업자", "소상공인", "기업"]
+
+
+def is_not_for_student(row):
+    text = f"{row['name'] or ''} {(row['description'] or '')[:80]}"
+    return any(w in text for w in NOT_STUDENT_WORDS)
+
+
 def rule_candidates(region: str, age: int, n: int):
     """기존 방식: 지역이 맞는 것 > 청년 관련 순으로 n개"""
     conn = get_connection()
@@ -116,10 +125,12 @@ def rule_candidates(region: str, age: int, n: int):
         text = f"{r['target_region'] or ''} {r['name'] or ''}"
         r["region_match"] = any(k in text for k in keys)
         r["youth"] = is_youth and ("청년" in text or "대학" in text or "장학" in text)
-    rows.sort(key=lambda r: (r["region_match"], r["youth"]), reverse=True)
+        r["student_ok"] = not is_not_for_student(r)
+    rows.sort(key=lambda r: (r["region_match"], r["student_ok"], r["youth"]), reverse=True)
     result = rows[:n]
     for r in result:
         r.pop("youth", None)
+        r.pop("student_ok", None)
     return result
 
 
@@ -179,12 +190,15 @@ def _ask_ai(user, candidates, limit):
         "[고르는 규칙]\n"
         "1. 이름이나 설명에 특정 시·군·구가 적혀 있고, 그곳이 사용자 거주지와 다르면 절대 고르지 마.\n"
         "2. 나이, 소득, 대학생 여부가 맞을 가능성이 높은 것을 우선해.\n"
-        "3. 대학생에게 당장 도움 되는 것(등록금, 주거, 생활비, 취업 준비)을 앞에 둬.\n"
-        "4. 확신이 없으면 고르지 마. 개수를 억지로 채우지 마.\n\n"
+        "3. 대학생에게 당장 도움 되는 것(등록금, 장학금, 주거, 생활비, 교통비)을 앞에 둬.\n"
+        "4. 노동자·근로자·직장인·창업자·사업자 대상은 대학생과 맞지 않으니 고르지 마.\n"
+        "5. 확신이 없으면 고르지 마. 개수를 억지로 채우지 마.\n\n"
         "[이유 쓰는 법]\n"
         "- 25~40자 한국어 한 문장.\n"
-        "- 지원금 이름을 그대로 반복하지 말고, 이 사용자의 조건(나이, 지역, 학년, 소득) 중 무엇이 맞는지 구체적으로 써.\n"
-        "- 좋은 예: \"충남 거주 대학생이라 월세 이자 부담을 줄일 수 있어요\"\n"
+        "- 지원금 이름을 그대로 반복하지 말고, 이 사용자의 조건(나이, 학년, 소득) 중 무엇이 맞는지 구체적으로 써.\n"
+        "- 지역은 후보의 이름이나 설명에 사용자 지역이 실제로 적혀 있을 때만 이유로 써. 적혀 있지 않으면 지역 이야기를 하지 마.\n"
+        "- 좋은 예 (지역이 적힌 후보): \"충남 거주 대학생이라 월세 이자 부담을 줄일 수 있어요\"\n"
+        "- 좋은 예 (지역이 없는 후보): \"취업 준비하는 2학년이라 시험 응시료 부담을 덜 수 있어요\"\n"
         "- 나쁜 예: \"청년 주거비 지원\"\n\n"
         f"최대 {limit}개를 적합한 순서대로 골라.\n"
         '반드시 JSON으로만 답해: {"items": [{"id": 숫자, "reason": "이유"}]}\n\n'
@@ -224,7 +238,7 @@ def _ask_ai(user, candidates, limit):
 
 
 def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
-    key = f"v5|{region}|{age}|{income}|{year}|{limit}"  # v5: 프롬프트 바뀌면 숫자 올리기
+    key = f"v6|{region}|{age}|{income}|{year}|{limit}"  # v6: 프롬프트 바뀌면 숫자 올리기
 
     # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
     try:
