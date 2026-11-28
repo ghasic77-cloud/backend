@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import requests
 from psycopg2.extras import RealDictCursor, Json
@@ -20,6 +21,23 @@ def region_keywords(region: str):
     return [w[:2] for w in (region or "").split() if len(w) >= 2]
 
 
+# "관악구 청년 월세", "고흥군에 주민등록", "양산시 거주" 처럼 특정 지역 전용인지 찾기
+PLACE_AT_START = re.compile(r"^\s*(?:\d{4}년\s*)?([가-힣]{1,4}(?:시|군|구))\s")
+PLACE_IN_TEXT = re.compile(r"([가-힣]{1,4}(?:시|군|구))\s*(?:에\s*)?(?:주민등록|거주|관내)")
+
+
+def is_other_region(row, keys):
+    """지원금이 특정 시·군·구 전용인데, 그곳이 사용자 거주지가 아니면 True"""
+    places = []
+    m = PLACE_AT_START.match(row["name"] or "")
+    if m:
+        places.append(m.group(1))
+    places += PLACE_IN_TEXT.findall(row["description"] or "")
+    if not places or not keys:
+        return False
+    return not any(k in p for p in places for k in keys)
+
+
 def rule_candidates(region: str, age: int, n: int):
     """기존 방식: 지역이 맞는 것 > 청년 관련 순으로 n개"""
     conn = get_connection()
@@ -33,6 +51,8 @@ def rule_candidates(region: str, age: int, n: int):
 
     keys = region_keywords(region)
     is_youth = 19 <= age <= 34
+    # 다른 지역 전용 지원금은 처음부터 후보에서 뺌
+    rows = [r for r in rows if not is_other_region(r, keys)]
     for r in rows:
         text = f"{r['target_region'] or ''} {r['name'] or ''}"
         r["region_match"] = any(k in text for k in keys)
@@ -145,7 +165,7 @@ def _ask_ai(user, candidates, limit):
 
 
 def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
-    key = f"v3|{region}|{age}|{income}|{year}|{limit}"  # v3: 프롬프트 바뀌면 숫자 올리기
+    key = f"v4|{region}|{age}|{income}|{year}|{limit}"  # v4: 프롬프트 바뀌면 숫자 올리기
 
     # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
     try:
