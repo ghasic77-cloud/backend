@@ -129,9 +129,9 @@ def get_volunteers(region: str = "", page: int = 1):
         "SELECT id, title, organization, region, apply_url, source, "
         "       start_date, end_date, notice_end, start_hour, end_hour, status "
         "FROM volunteer_posts "
-        "WHERE COALESCE(notice_end, end_date) >= (now() AT TIME ZONE 'Asia/Seoul')::date "
+                "WHERE notice_end > (now() AT TIME ZONE 'Asia/Seoul')::date "
         "  AND COALESCE(status, '') <> '모집완료' "
-        "ORDER BY (region ILIKE %s) DESC, COALESCE(notice_end, end_date), id "
+        "ORDER BY (region ILIKE %s) DESC, notice_end, id "
         "LIMIT 20 OFFSET %s",
         (pattern, offset))
     rows = cur.fetchall()
