@@ -207,23 +207,27 @@ def _ask_ai(user, candidates, limit):
         f"- 나이: 만 {user['age']}세\n"
         f"- 거주지: {user['region']}\n"
         f"- 소득: {user['income']}분위 (1분위가 가장 낮음)\n"
-        f"- 대학교 {user['year']}학년 재학 중\n\n"
+        f"- 대학교 {user['year']}학년 ({user.get('enrollment') or '재학생'})\n"
+        f"- 거주 형태: {user.get('housing') or '모름'}\n"
+        f"- 군 복무: {user.get('military') or '모름'}\n\n"
         "[고르는 규칙]\n"
         "1. 이름이나 설명에 특정 시·군·구가 적혀 있고, 그곳이 사용자 거주지와 다르면 절대 고르지 마.\n"
         "2. 나이, 소득, 대학생 여부가 맞을 가능성이 높은 것을 우선해.\n"
         "3. 대학생에게 당장 도움 되는 것(등록금, 장학금, 주거, 생활비, 교통비)을 앞에 둬.\n"
         "4. 노동자·근로자·직장인·창업자·사업자 대상은 대학생과 맞지 않으니 고르지 마.\n"
-        "5. 확신이 없으면 고르지 마. 개수를 억지로 채우지 마.\n"
+        "5. 지역이 안 맞거나 대상이 확실히 다른 것만 빼고, 맞을 가능성이 있는 것은 골라도 돼.\n"
         "6. 사용자는 대학생이야. 후보에 장학금(특히 국가장학금·근로장학금)이 있으면 1~2개는 꼭 포함해.\n"
-        "7. 이유에 '장학금 대신'처럼 다른 지원과 비교하는 말은 쓰지 마.\n\n"
+        "7. 이유에 '장학금 대신'처럼 다른 지원과 비교하는 말은 쓰지 마.\n"
+        "8. 독립 거주면 월세·주거 지원을, 부모님과 거주면 등록금·생활비 지원을 더 앞에 둬. 휴학생이면 재학생 전용은 빼.\n\n"
         "[이유 쓰는 법]\n"
-        "- 25~40자 한국어 한 문장.\n"
-        "- 지원금 이름을 그대로 반복하지 말고, 이 사용자의 조건(나이, 학년, 소득) 중 무엇이 맞는지 구체적으로 써.\n"
+        "- 40~60자 한국어, 1~2문장. 두 가지를 꼭 담아: ① 왜 이 사용자에게 맞는지 ② 무엇을 받는지.\n"
+        "- ① 이 사용자의 조건(나이, 학년, 소득) 중 무엇이 맞는지 구체적으로 써. 지원금 이름을 그대로 반복하지 마.\n"
+        "- ② 금액·횟수는 후보 설명에 숫자가 적혀 있을 때만 그대로 써. 없으면 숫자를 지어내지 말고 혜택 종류만 써.\n"
         "- 지역은 후보의 이름이나 설명에 사용자 지역이 실제로 적혀 있을 때만 이유로 써. 적혀 있지 않으면 지역 이야기를 하지 마.\n"
-        "- 좋은 예 (지역이 적힌 후보): \"충남 거주 대학생이라 월세 이자 부담을 줄일 수 있어요\"\n"
-        "- 좋은 예 (지역이 없는 후보): \"취업 준비하는 2학년이라 시험 응시료 부담을 덜 수 있어요\"\n"
+        "- 좋은 예 (설명에 금액 있음): \"소득 3분위 대학생이라 대상이에요. 자격증 응시료를 연 최대 10만 원까지 지원받아요\"\n"
+        "- 좋은 예 (설명에 금액 없음): \"충남 거주 대학생이라 대상이에요. 월세 대출 이자 일부를 지원받을 수 있어요\"\n"
         "- 나쁜 예: \"청년 주거비 지원\"\n\n"
-        f"최대 {limit}개를 적합한 순서대로 골라.\n"
+        f"반드시 {limit}개를 적합한 순서대로 골라.\n"
         '반드시 JSON으로만 답해: {"items": [{"id": 숫자, "reason": "이유"}]}\n\n'
         "[후보] (id | 이름 | 설명 | 지역)\n" + "\n".join(lines)
     )
@@ -260,21 +264,79 @@ def _ask_ai(user, candidates, limit):
     return _parse_items(text)
 
 
-def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
-    key = f"v7|{region}|{age}|{income}|{year}|{limit}"  # v7: 프롬프트 바뀌면 숫자 올리기
+def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5,
+                 refresh: bool = False, exclude: str = "",
+                 enrollment: str = "", housing: str = "", military: str = ""):
+    """refresh=True: '다시 추천받기' → 캐시 무시하고 새로 고름
+    exclude: 방금 보여준 지원금 id들 (보여준 순서대로 "12,34,56")
+      → 1등과 장학금은 남기고(최대 2개), 나머지만 새 후보로 교체"""
+    key = (f"v9|{region}|{age}|{income}|{year}|{enrollment}|{housing}|{military}|{limit}")
+    # v9: 프롬프트 바뀌면 숫자 올리기
 
     # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
+    cached = None
     try:
         cached = _cache_get(key)
-        if cached:
-            return cached
     except Exception as e:
         print(f"AI 캐시 오류: {e}")
+    if cached and not refresh:
+        return cached
 
-    candidates = rule_candidates(region, age, 30)
-    fallback = {"ai": False, "data": [dict(c, reason="") for c in candidates[:limit]]}
+    all_candidates = rule_candidates(region, age, 40)
+    by_id_all = {c["id"]: c for c in all_candidates}
+
+    # 2) 다시 추천: 직전 결과 중 1등 + 장학금은 그대로 두기 (최대 2개)
+    keep = []
+    prev_ids = [int(x) for x in exclude.split(",") if x.strip().isdigit()] if refresh else []
+    if prev_ids:
+        prev_items = {d["id"]: d for d in (cached or {}).get("data", [])}
+        for i, pid in enumerate(prev_ids):
+            item = prev_items.get(pid) or by_id_all.get(pid)
+            if item and (i == 0 or is_scholarship(item)):
+                keep.append(dict(item))
+            if len(keep) >= 2:
+                break
+
+    candidates = all_candidates
+    if prev_ids:
+        rest = [c for c in candidates if c["id"] not in set(prev_ids)]
+        if len(rest) >= limit:  # 남은 게 너무 적으면 그냥 전체에서 고름
+            candidates = rest
+    candidates = candidates[:30]
+    need = limit - len(keep)
+
+    fallback_new = [dict(c, reason="") for c in candidates
+                    if all(c["id"] != k["id"] for k in keep)][:need]
+    fallback = {"ai": False, "data": keep + fallback_new}
 
     if not (GROQ_API_KEY or GEMINI_API_KEY):
+        return fallback
+
+    # 3) AI에게 후보 중에서 고르게 함
+    try:
+        user = {"region": region, "age": age, "income": income, "year": year,
+                "enrollment": enrollment, "housing": housing, "military": military}
+        picks = _ask_ai(user, candidates, need)
+        by_id = {c["id"]: c for c in candidates}
+        data = list(keep)
+        for p in picks:
+            c = by_id.get(int(p.get("id", -1)))
+            if c and all(c["id"] != d["id"] for d in data):
+                data.append(dict(c, reason=str(p.get("reason", ""))[:120]))
+        if len(data) == len(keep):
+            return fallback
+        # AI가 덜 골랐으면 나머지는 규칙 기반 후보로 채워서 항상 limit개
+        for c in candidates:
+            if len(data) >= limit:
+                break
+            if all(c["id"] != d["id"] for d in data):
+                data.append(dict(c, reason=""))
+        result = {"ai": True, "data": data[:limit]}
+        _cache_set(key, result)
+        return result
+    except Exception as e:
+        # 4) AI가 실패하면 기존 추천으로 대신 보여줌
+        print(f"AI 추천 오류: {e}")
         return fallback
 
     # 2) AI에게 후보 30개 중에서 고르게 함
