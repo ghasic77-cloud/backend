@@ -25,7 +25,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+collect_lock = threading.Lock()
+
 def update_all():
+    # 이미 수집 중이면 또 시작하지 않음
+    if not collect_lock.acquire(blocking=False):
+        print("이미 수집 중이라 건너뜀")
+        return
     try:
         print("데이터 수집 시작")
         get_volunteer_posts()
@@ -40,6 +46,8 @@ def update_all():
         print("공공서비스 완료")
     except Exception as e:
         print(f"데이터 수집 오류: {e}")
+    finally:
+        collect_lock.release()
 
 scheduler = BackgroundScheduler()
 scheduler.add_job(update_all, 'cron', hour=0, minute=0)
