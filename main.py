@@ -4,6 +4,7 @@ from api.welfare_local_api import get_local_welfare
 from api.welfare_central_api import get_central_welfare
 from api.scholarship_api import get_scholarship
 from api.public_service_api import get_public_service
+from api.ai_recommend import ai_recommend
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -103,6 +104,11 @@ def recommend_subsidies(region: str = "", age: int = 0, limit: int = 5):
         r.pop("youth", None)
     return {"data": result}
 
+@app.get("/subsidies/ai-recommend")
+def ai_recommend_subsidies(region: str = "", age: int = 0, income: int = 0,
+                           year: int = 0, limit: int = 5):
+    return ai_recommend(region, age, income, year, limit)
+
 @app.get("/volunteers")
 def get_volunteers(region: str = "", page: int = 1):
     keys = region_keywords(region)
@@ -110,10 +116,15 @@ def get_volunteers(region: str = "", page: int = 1):
     conn = get_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
     offset = (page - 1) * 20
+    # 모집 마감일(없으면 활동 종료일)이 오늘 이후이고, 모집완료가 아닌 공고만
     cur.execute(
-        "SELECT id, title, organization, region, apply_url, source "
+        "SELECT id, title, organization, region, apply_url, source, "
+        "       start_date, end_date, notice_end, start_hour, end_hour, status "
         "FROM volunteer_posts "
-        "ORDER BY (region ILIKE %s) DESC, id LIMIT 20 OFFSET %s",
+        "WHERE COALESCE(notice_end, end_date) >= (now() AT TIME ZONE 'Asia/Seoul')::date "
+        "  AND COALESCE(status, '') <> '모집완료' "
+        "ORDER BY (region ILIKE %s) DESC, COALESCE(notice_end, end_date), id "
+        "LIMIT 20 OFFSET %s",
         (pattern, offset))
     rows = cur.fetchall()
     cur.close()
