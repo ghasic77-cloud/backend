@@ -4,7 +4,7 @@ from api.welfare_local_api import get_local_welfare
 from api.welfare_central_api import get_central_welfare
 from api.scholarship_api import get_scholarship
 from api.public_service_api import get_public_service
-from api.ai_recommend import ai_recommend
+from api.ai_recommend import ai_recommend, is_other_region, is_scholarship, KOSAF_URL
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -75,17 +75,33 @@ def db_test():
         return {"message": f"DB 연결 실패: {str(e)}"}
 
 @app.get("/subsidies")
-def get_subsidies(page: int = 1):
+def get_subsidies(page: int = 1, region: str = "", size: int = 20):
     conn = get_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
-    offset = (page - 1) * 20
     cur.execute(
         "SELECT id, name, description, apply_url, source, target_region "
-        "FROM subsidies ORDER BY id LIMIT 20 OFFSET %s", (offset,))
+        "FROM subsidies WHERE name IS NOT NULL ORDER BY id")
     rows = cur.fetchall()
     cur.close()
     conn.close()
-    return {"page": page, "data": rows}
+
+    if region:
+        # 다른 지역 전용 지원금은 빼기
+        rows = [r for r in rows if not is_other_region(r, region)]
+        keys = [w[:2] for w in region.split() if len(w) >= 2]
+        # 장학금 → 우리 지역 → 나머지 순
+        rows.sort(key=lambda r: (
+            is_scholarship(r),
+            any(k in f"{r['target_region'] or ''} {r['name'] or ''}" for k in keys),
+        ), reverse=True)
+
+    for r in rows:
+        # 장학재단 데이터는 신청 링크가 비어 있음 → 장학재단 홈페이지로
+        if not r["apply_url"] and is_scholarship(r):
+            r["apply_url"] = KOSAF_URL
+
+    start = (page - 1) * size
+    return {"page": page, "total": len(rows), "data": rows[start:start + size]}
 
 @app.get("/subsidies/recommend")
 def recommend_subsidies(region: str = "", age: int = 0, limit: int = 5):
