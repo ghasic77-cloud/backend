@@ -97,7 +97,7 @@ def is_other_region(row, region: str):
     return False  # 지역 언급 없음 = 전국 대상으로 봄
 
 
-# 대학생보다는 직장인·창업자에게 맞는 지원금 (뒤로 보냄)
+# 대학생보다는 직장인·창업자·구직자에게 맞는 지원금 (뒤로 보냄)
 NOT_STUDENT_WORDS = ["노동자", "근로자", "재직", "직장인", "창업", "사업자", "소상공인", "기업"]
 
 
@@ -106,8 +106,17 @@ def is_not_for_student(row):
     return any(w in text for w in NOT_STUDENT_WORDS)
 
 
+# 대학생이면 거의 다 해당되는 핵심 장학금 (후보에 꼭 넣고 앞에 둠)
+CORE_SCHOLARSHIP_WORDS = ["국가장학금", "근로장학", "주거안정장학", "다자녀"]
+KOSAF_URL = "https://www.kosaf.go.kr"
+
+
+def is_scholarship(row):
+    return row.get("source") == "한국장학재단" or "장학" in (row.get("name") or "")
+
+
 def rule_candidates(region: str, age: int, n: int):
-    """기존 방식: 지역이 맞는 것 > 청년 관련 순으로 n개"""
+    """지역이 맞는 것 > 청년 관련 순으로 n개 + 장학금 후보는 따로 꼭 챙김"""
     conn = get_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
     cur.execute(
@@ -127,10 +136,22 @@ def rule_candidates(region: str, age: int, n: int):
         r["youth"] = is_youth and ("청년" in text or "대학" in text or "장학" in text)
         r["student_ok"] = not is_not_for_student(r)
     rows.sort(key=lambda r: (r["region_match"], r["student_ok"], r["youth"]), reverse=True)
-    result = rows[:n]
+
+    # 장학금은 지역 정보가 없어서 정렬하면 뒤로 밀림 → 따로 최대 10개 확보
+    scholarships = [r for r in rows if is_scholarship(r) and r["student_ok"]]
+    scholarships.sort(
+        key=lambda r: any(w in (r["name"] or "") for w in CORE_SCHOLARSHIP_WORDS),
+        reverse=True)
+    scholarships = scholarships[:10]
+    others = [r for r in rows if r not in scholarships][: max(n - len(scholarships), 0)]
+    result = scholarships + others
+
     for r in result:
         r.pop("youth", None)
         r.pop("student_ok", None)
+        # 장학재단 데이터는 신청 링크가 비어 있음 → 장학재단 홈페이지로
+        if not r.get("apply_url") and is_scholarship(r):
+            r["apply_url"] = KOSAF_URL
     return result
 
 
@@ -192,7 +213,9 @@ def _ask_ai(user, candidates, limit):
         "2. 나이, 소득, 대학생 여부가 맞을 가능성이 높은 것을 우선해.\n"
         "3. 대학생에게 당장 도움 되는 것(등록금, 장학금, 주거, 생활비, 교통비)을 앞에 둬.\n"
         "4. 노동자·근로자·직장인·창업자·사업자 대상은 대학생과 맞지 않으니 고르지 마.\n"
-        "5. 확신이 없으면 고르지 마. 개수를 억지로 채우지 마.\n\n"
+        "5. 확신이 없으면 고르지 마. 개수를 억지로 채우지 마.\n"
+        "6. 사용자는 대학생이야. 후보에 장학금(특히 국가장학금·근로장학금)이 있으면 1~2개는 꼭 포함해.\n"
+        "7. 이유에 '장학금 대신'처럼 다른 지원과 비교하는 말은 쓰지 마.\n\n"
         "[이유 쓰는 법]\n"
         "- 25~40자 한국어 한 문장.\n"
         "- 지원금 이름을 그대로 반복하지 말고, 이 사용자의 조건(나이, 학년, 소득) 중 무엇이 맞는지 구체적으로 써.\n"
@@ -238,7 +261,7 @@ def _ask_ai(user, candidates, limit):
 
 
 def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
-    key = f"v6|{region}|{age}|{income}|{year}|{limit}"  # v6: 프롬프트 바뀌면 숫자 올리기
+    key = f"v7|{region}|{age}|{income}|{year}|{limit}"  # v7: 프롬프트 바뀌면 숫자 올리기
 
     # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
     try:
