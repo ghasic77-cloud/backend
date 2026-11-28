@@ -114,8 +114,11 @@ def recommend_subsidies(region: str = "", age: int = 0, limit: int = 5):
 
 @app.get("/subsidies/ai-recommend")
 def ai_recommend_subsidies(region: str = "", age: int = 0, income: int = 0,
-                           year: int = 0, limit: int = 5):
-    return ai_recommend(region, age, income, year, limit)
+                           year: int = 0, limit: int = 5,
+                           refresh: bool = False, exclude: str = "",
+                           enrollment: str = "", housing: str = "", military: str = ""):
+    return ai_recommend(region, age, income, year, limit, refresh, exclude,
+                        enrollment, housing, military)
 
 @app.get("/volunteers")
 def get_volunteers(region: str = "", page: int = 1):
