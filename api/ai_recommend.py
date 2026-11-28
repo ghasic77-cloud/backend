@@ -1,1 +1,143 @@
+import os
+import json
+import requests
+from psycopg2.extras import RealDictCursor, Json
+from dotenv import load_dotenv
+import sys
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from database import get_connection
 
+load_dotenv()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+# 모델은 Render 환경변수 OPENAI_MODEL로 바꿀 수 있음
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
+
+
+def region_keywords(region: str):
+    # "서울특별시 종로구" -> ["서울", "종로"]
+    return [w[:2] for w in (region or "").split() if len(w) >= 2]
+
+
+def rule_candidates(region: str, age: int, n: int):
+    """기존 방식: 지역이 맞는 것 > 청년 관련 순으로 n개"""
+    conn = get_connection()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur.execute(
+        "SELECT id, name, description, apply_url, source, target_region "
+        "FROM subsidies WHERE name IS NOT NULL")
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    keys = region_keywords(region)
+    is_youth = 19 <= age <= 34
+    for r in rows:
+        text = f"{r['target_region'] or ''} {r['name'] or ''}"
+        r["region_match"] = any(k in text for k in keys)
+        r["youth"] = is_youth and ("청년" in text or "대학" in text or "장학" in text)
+    rows.sort(key=lambda r: (r["region_match"], r["youth"]), reverse=True)
+    result = rows[:n]
+    for r in result:
+        r.pop("youth", None)
+    return result
+
+
+def _cache_get(key):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ai_cache (
+            cache_key TEXT PRIMARY KEY,
+            result JSONB,
+            created_on DATE
+        )""")
+    conn.commit()
+    cur.execute(
+        "SELECT result FROM ai_cache WHERE cache_key = %s "
+        "AND created_on = (now() AT TIME ZONE 'Asia/Seoul')::date", (key,))
+    row = cur.fetchone()
+    cur.close()
+    conn.close()
+    return row[0] if row else None
+
+
+def _cache_set(key, result):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO ai_cache (cache_key, result, created_on)
+        VALUES (%s, %s, (now() AT TIME ZONE 'Asia/Seoul')::date)
+        ON CONFLICT (cache_key) DO UPDATE
+        SET result = EXCLUDED.result, created_on = EXCLUDED.created_on
+    """, (key, Json(result)))
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def _ask_openai(user, candidates, limit):
+    lines = [
+        f"{c['id']} | {c['name']} | {(c['description'] or '')[:80]} | 지역: {c['target_region'] or '전국'}"
+        for c in candidates
+    ]
+    prompt = (
+        "너는 한국 청년에게 정부 지원금을 추천하는 도우미야.\n"
+        f"사용자: 만 {user['age']}세, 거주지 {user['region']}, "
+        f"소득 {user['income']}분위, 대학교 {user['year']}학년.\n\n"
+        "아래 후보 중 이 사용자가 실제로 신청할 수 있을 가능성이 높은 것만 골라.\n"
+        "다른 지역 주민만 받을 수 있는 지원금은 고르지 마.\n"
+        f"최대 {limit}개를 적합한 순서대로 고르고, 각각 왜 맞는지 25자 이내 한국어 한 문장으로 써.\n"
+        '반드시 JSON으로만 답해: {"items": [{"id": 숫자, "reason": "이유"}]}\n\n'
+        "후보 (id | 이름 | 설명 | 지역):\n" + "\n".join(lines)
+    )
+    res = requests.post(
+        "https://api.openai.com/v1/chat/completions",
+        headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+        json={
+            "model": OPENAI_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"},
+        },
+        timeout=40,
+    )
+    res.raise_for_status()
+    text = res.json()["choices"][0]["message"]["content"]
+    return json.loads(text).get("items", [])
+
+
+def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
+    key = f"{region}|{age}|{income}|{year}|{limit}"
+
+    # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
+    try:
+        cached = _cache_get(key)
+        if cached:
+            return cached
+    except Exception as e:
+        print(f"AI 캐시 오류: {e}")
+
+    candidates = rule_candidates(region, age, 30)
+    fallback = {"ai": False, "data": [dict(c, reason="") for c in candidates[:limit]]}
+
+    if not OPENAI_API_KEY:
+        return fallback
+
+    # 2) AI에게 후보 30개 중에서 고르게 함
+    try:
+        user = {"region": region, "age": age, "income": income, "year": year}
+        picks = _ask_openai(user, candidates, limit)
+        by_id = {c["id"]: c for c in candidates}
+        data = []
+        for p in picks:
+            c = by_id.get(int(p.get("id", -1)))
+            if c and c not in data:
+                data.append(dict(c, reason=str(p.get("reason", ""))[:60]))
+        if not data:
+            return fallback
+        result = {"ai": True, "data": data[:limit]}
+        _cache_set(key, result)
+        return result
+    except Exception as e:
+        # 3) AI가 실패하면 기존 추천으로 대신 보여줌
+        print(f"AI 추천 오류: {e}")
+        return fallback
