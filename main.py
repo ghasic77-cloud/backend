@@ -25,12 +25,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 수집이 겹쳐서 돌지 않게 막는 자물쇠 (이미 도는 중이면 새로 시작 안 함)
 collect_lock = threading.Lock()
 
+
 def update_all():
-    # 이미 수집 중이면 또 시작하지 않음
     if not collect_lock.acquire(blocking=False):
-        print("이미 수집 중이라 건너뜀")
+        print("이미 데이터 수집 중이라 건너뜀")
         return
     try:
         print("데이터 수집 시작")
@@ -74,8 +75,29 @@ def db_test():
     except Exception as e:
         return {"message": f"DB 연결 실패: {str(e)}"}
 
+# 청년·대학생과 거리가 먼 지원금 (목록에서 뺌)
+NOT_YOUTH_WORDS = ["유치원", "어린이집", "영유아", "노인", "어르신", "경로", "참전", "보훈",
+                   "출산", "산모", "임산부", "신생아", "장례", "치매", "요양"]
+YOUTH_WORDS = ["청년", "대학", "장학", "학자금"]
+
+
+def guess_category(text):
+    """이름·설명 글자로 카테고리 나누기 (앱의 탭: 재정/주거/취업/교육/생활)"""
+    def has(words):
+        return any(w in text for w in words)
+    if has(["장학", "등록금", "학자금", "교육", "훈련", "강좌", "학습"]):
+        return "교육"
+    if has(["주거", "월세", "전세", "임대", "이사", "주택", "보증금"]):
+        return "주거"
+    if has(["취업", "일자리", "구직", "채용", "자격증", "응시", "면접", "인턴"]):
+        return "취업"
+    if has(["문화", "건강", "심리", "상담", "교통", "의료", "여행", "체육"]):
+        return "생활"
+    return "재정"
+
+
 @app.get("/subsidies")
-def get_subsidies(page: int = 1, region: str = "", size: int = 20):
+def get_subsidies(page: int = 1, region: str = "", category: str = "", size: int = 20):
     conn = get_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
     cur.execute(
@@ -85,20 +107,31 @@ def get_subsidies(page: int = 1, region: str = "", size: int = 20):
     cur.close()
     conn.close()
 
+    # 청년과 거리가 먼 것 빼기
+    rows = [r for r in rows
+            if not any(w in (r["name"] or "") for w in NOT_YOUTH_WORDS)]
     if region:
-        # 다른 지역 전용 지원금은 빼기
+        # 다른 지역 전용 지원금 빼기
         rows = [r for r in rows if not is_other_region(r, region)]
-        keys = [w[:2] for w in region.split() if len(w) >= 2]
-        # 장학금 → 우리 지역 → 나머지 순
-        rows.sort(key=lambda r: (
-            is_scholarship(r),
-            any(k in f"{r['target_region'] or ''} {r['name'] or ''}" for k in keys),
-        ), reverse=True)
 
+    keys = [w[:2] for w in region.split() if len(w) >= 2]
     for r in rows:
+        text = f"{r['name'] or ''} {r['description'] or ''}"
+        r["category"] = guess_category(text)
         # 장학재단 데이터는 신청 링크가 비어 있음 → 장학재단 홈페이지로
         if not r["apply_url"] and is_scholarship(r):
             r["apply_url"] = KOSAF_URL
+
+    # 탭(카테고리) 거르기
+    if category and category != "전체":
+        rows = [r for r in rows if r["category"] == category]
+
+    # 장학금 → 청년·대학 관련 → 우리 지역 → 나머지 순
+    rows.sort(key=lambda r: (
+        is_scholarship(r),
+        any(w in (r["name"] or "") for w in YOUTH_WORDS),
+        any(k in f"{r['target_region'] or ''} {r['name'] or ''}" for k in keys),
+    ), reverse=True)
 
     start = (page - 1) * size
     return {"page": page, "total": len(rows), "data": rows[start:start + size]}
@@ -143,12 +176,12 @@ def get_volunteers(region: str = "", page: int = 1):
     conn = get_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
     offset = (page - 1) * 20
-    # 모집 마감일(없으면 활동 종료일)이 오늘 이후이고, 모집완료가 아닌 공고만
+    # 모집 마감일이 내일 이후이고, 모집완료가 아닌 공고만 (오늘 마감은 1365에서 신청이 막히는 경우가 많음)
     cur.execute(
         "SELECT id, title, organization, region, apply_url, source, "
         "       start_date, end_date, notice_end, start_hour, end_hour, status "
         "FROM volunteer_posts "
-                "WHERE notice_end > (now() AT TIME ZONE 'Asia/Seoul')::date "
+        "WHERE notice_end > (now() AT TIME ZONE 'Asia/Seoul')::date "
         "  AND COALESCE(status, '') <> '모집완료' "
         "ORDER BY (region ILIKE %s) DESC, notice_end, id "
         "LIMIT 20 OFFSET %s",
@@ -160,6 +193,8 @@ def get_volunteers(region: str = "", page: int = 1):
 
 @app.get("/fetch-data")
 def fetch_data():
+    if collect_lock.locked():
+        return {"message": "이미 데이터 수집 중이에요. 끝날 때까지 기다려주세요"}
     threading.Thread(target=update_all, daemon=True).start()
     return {"message": "데이터 수집 시작됨"}
 
