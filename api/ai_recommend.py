@@ -1,5 +1,4 @@
 import os
-import re
 import json
 import requests
 from psycopg2.extras import RealDictCursor, Json
@@ -21,21 +20,81 @@ def region_keywords(region: str):
     return [w[:2] for w in (region or "").split() if len(w) >= 2]
 
 
-# "관악구 청년 월세", "고흥군에 주민등록", "양산시 거주" 처럼 특정 지역 전용인지 찾기
-PLACE_AT_START = re.compile(r"^\s*(?:\d{4}년\s*)?([가-힣]{1,4}(?:시|군|구))\s")
-PLACE_IN_TEXT = re.compile(r"([가-힣]{1,4}(?:시|군|구))\s*(?:에\s*)?(?:주민등록|거주|관내)")
+# ───── 지역 판별 ─────
+SIDO_ALIASES = {
+    "서울특별시": ["서울"], "부산광역시": ["부산"], "대구광역시": ["대구"], "인천광역시": ["인천"],
+    "광주광역시": ["광주"], "대전광역시": ["대전"], "울산광역시": ["울산"], "세종특별자치시": ["세종"],
+    "경기도": ["경기"], "강원특별자치도": ["강원"], "충청북도": ["충북", "충청북도"],
+    "충청남도": ["충남", "충청남도"], "전북특별자치도": ["전북", "전라북도"],
+    "전라남도": ["전남", "전라남도"], "경상북도": ["경북", "경상북도"],
+    "경상남도": ["경남", "경상남도"], "제주특별자치도": ["제주"],
+}
+
+SIGUNGU = """
+강남구 강동구 강북구 강서구 관악구 광진구 구로구 금천구 노원구 도봉구 동대문구 동작구 마포구 서대문구
+서초구 성동구 성북구 송파구 양천구 영등포구 용산구 은평구 종로구 중랑구 금정구 기장군 동래구 부산진구
+사상구 사하구 수영구 연제구 영도구 해운대구 군위군 달서구 달성군 수성구 강화군 검단구 계양구 남동구
+미추홀구 부평구 연수구 영종구 옹진군 제물포구 광산구 대덕구 유성구 울주군 가평군 고양시 과천시 광명시
+광주시 구리시 군포시 김포시 남양주시 동두천시 부천시 성남시 수원시 시흥시 안산시 안성시 안양시 양주시
+양평군 여주시 연천군 오산시 용인시 의왕시 의정부시 이천시 파주시 평택시 포천시 하남시 화성시 강릉시
+고성군 동해시 삼척시 속초시 양구군 양양군 영월군 원주시 인제군 정선군 철원군 춘천시 태백시 평창군
+홍천군 화천군 횡성군 괴산군 단양군 보은군 영동군 옥천군 음성군 제천시 증평군 진천군 청주시 충주시
+계룡시 공주시 금산군 논산시 당진시 보령시 부여군 서산시 서천군 아산시 예산군 천안시 청양군 태안군
+홍성군 고창군 군산시 김제시 남원시 무주군 부안군 순창군 완주군 익산시 임실군 장수군 전주시 정읍시
+진안군 강진군 고흥군 곡성군 광양시 구례군 나주시 담양군 목포시 무안군 보성군 순천시 신안군 여수시
+영광군 영암군 완도군 장성군 장흥군 진도군 함평군 해남군 화순군 경산시 경주시 고령군 구미시 김천시
+문경시 봉화군 상주시 성주군 안동시 영덕군 영양군 영주시 영천시 예천군 울릉군 울진군 의성군 청도군
+청송군 칠곡군 포항시 거제시 거창군 김해시 남해군 밀양시 사천시 산청군 양산시 의령군 진주시 창녕군
+창원시 통영시 하동군 함안군 함양군 합천군 서귀포시 제주시
+""".split()
+
+# 이름(제목)에서는 "포천"처럼 시·군·구 글자 없이 써도 찾고,
+# 설명에서는 "포천시"처럼 정확한 이름만 찾음 (설명엔 '예산', '부여', '고령' 같은 일반 단어가 많아서)
+AMBIGUOUS = {"예산", "부여", "고령", "영양", "음성", "장수", "상주", "영광", "구미", "고성",
+             "양산", "진도", "보은", "화성", "동해", "안성", "광명", "의성", "청도", "신안"}
+SIGUNGU_BASE = sorted({n[:-1] for n in SIGUNGU if len(n) >= 3} - AMBIGUOUS, key=len, reverse=True)
+SIDO_TITLE = sorted({w for v in SIDO_ALIASES.values() for w in v}, key=len, reverse=True)
+SIDO_DESC = sorted(set(SIDO_ALIASES) | ({w for v in SIDO_ALIASES.values() for w in v} - {"경기"}),
+                   key=len, reverse=True)
 
 
-def is_other_region(row, keys):
-    """지원금이 특정 시·군·구 전용인데, 그곳이 사용자 거주지가 아니면 True"""
-    places = []
-    m = PLACE_AT_START.match(row["name"] or "")
-    if m:
-        places.append(m.group(1))
-    places += PLACE_IN_TEXT.findall(row["description"] or "")
-    if not places or not keys:
+def _found(words, text):
+    return {w for w in words if w in text}
+
+
+def _base(name):
+    return name[:-1] if len(name) >= 3 else name
+
+
+def user_places(region: str):
+    """'충청남도 천안시' -> ({'충남','충청남도'}, {'천안'})"""
+    parts = (region or "").split()
+    sido = set(SIDO_ALIASES.get(parts[0], [parts[0][:2]])) if parts else set()
+    sigungu = {_base(parts[1])} if len(parts) >= 2 else set()
+    return sido, sigungu
+
+
+def is_other_region(row, region: str):
+    """지원금 이름·설명에 나온 지역이 사용자 거주지와 다르면 True"""
+    my_sido, my_sigungu = user_places(region)
+    if not my_sido:
         return False
-    return not any(k in p for p in places for k in keys)
+    title = row["name"] or ""
+    desc = (row["description"] or "")[:150]
+
+    sigungu_in_text = _found(SIGUNGU_BASE, title)
+    sigungu_in_text |= {_base(n) for n in _found(SIGUNGU, title + " " + desc) if len(n) >= 3}
+    if sigungu_in_text:
+        # 시·군·구가 적혀 있으면: 내 시·군·구가 그중에 있어야 함
+        if my_sigungu:
+            return not (sigungu_in_text & my_sigungu)
+        return True
+
+    sido_in_text = _found(SIDO_TITLE, title) | _found(SIDO_DESC, desc)
+    if sido_in_text:
+        # 시·도만 적혀 있으면: 내 시·도여야 함
+        return not (sido_in_text & my_sido)
+    return False  # 지역 언급 없음 = 전국 대상으로 봄
 
 
 def rule_candidates(region: str, age: int, n: int):
@@ -52,7 +111,7 @@ def rule_candidates(region: str, age: int, n: int):
     keys = region_keywords(region)
     is_youth = 19 <= age <= 34
     # 다른 지역 전용 지원금은 처음부터 후보에서 뺌
-    rows = [r for r in rows if not is_other_region(r, keys)]
+    rows = [r for r in rows if not is_other_region(r, region)]
     for r in rows:
         text = f"{r['target_region'] or ''} {r['name'] or ''}"
         r["region_match"] = any(k in text for k in keys)
@@ -165,7 +224,7 @@ def _ask_ai(user, candidates, limit):
 
 
 def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
-    key = f"v4|{region}|{age}|{income}|{year}|{limit}"  # v4: 프롬프트 바뀌면 숫자 올리기
+    key = f"v5|{region}|{age}|{income}|{year}|{limit}"  # v5: 프롬프트 바뀌면 숫자 올리기
 
     # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
     try:
