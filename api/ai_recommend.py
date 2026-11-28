@@ -77,6 +77,14 @@ def _cache_set(key, result):
     conn.close()
 
 
+def _parse_items(text):
+    """AI 답에서 JSON 부분만 꺼내기 (앞뒤에 다른 글이나 ```json 이 붙어도 처리)"""
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        raise Exception(f"JSON 없음: {text[:200]}")
+    return json.loads(text[start:end + 1]).get("items", [])
+
+
 def _ask_ai(user, candidates, limit):
     lines = [
         f"{c['id']} | {c['name']} | {(c['description'] or '')[:120]} | 지역: {c['target_region'] or '전국'}"
@@ -110,14 +118,16 @@ def _ask_ai(user, candidates, limit):
             json={
                 "model": GROQ_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
-                "response_format": {"type": "json_object"},
+                "reasoning_effort": "low",
+                "max_completion_tokens": 2000,
+                "temperature": 0.3,
             },
             timeout=40,
         )
         if res.status_code != 200:
             raise Exception(f"Groq {res.status_code}: {res.text[:300]}")
-        text = res.json()["choices"][0]["message"]["content"]
-        return json.loads(text).get("items", [])
+        text = res.json()["choices"][0]["message"]["content"] or ""
+        return _parse_items(text)
 
     res = requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
@@ -131,11 +141,11 @@ def _ask_ai(user, candidates, limit):
     if res.status_code != 200:
         raise Exception(f"Gemini {res.status_code}: {res.text[:300]}")
     text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(text).get("items", [])
+    return _parse_items(text)
 
 
 def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5):
-    key = f"v2|{region}|{age}|{income}|{year}|{limit}"  # v2: 프롬프트 바뀌면 숫자 올리기
+    key = f"v3|{region}|{age}|{income}|{year}|{limit}"  # v3: 프롬프트 바뀌면 숫자 올리기
 
     # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
     try:
