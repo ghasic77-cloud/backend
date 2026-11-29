@@ -97,7 +97,8 @@ def guess_category(text):
 
 
 @app.get("/subsidies")
-def get_subsidies(page: int = 1, region: str = "", category: str = "", size: int = 20):
+def get_subsidies(page: int = 1, region: str = "", category: str = "", q: str = "",
+                  size: int = 20):
     conn = get_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
     cur.execute(
@@ -121,6 +122,12 @@ def get_subsidies(page: int = 1, region: str = "", category: str = "", size: int
         # 장학재단 데이터는 신청 링크가 비어 있음 → 장학재단 홈페이지로
         if not r["apply_url"] and is_scholarship(r):
             r["apply_url"] = KOSAF_URL
+
+    # 검색어 (띄어쓰기로 여러 단어 → 모두 들어간 것만)
+    words = q.split()
+    if words:
+        rows = [r for r in rows
+                if all(w in f"{r['name'] or ''} {r['description'] or ''}" for w in words)]
 
     # 탭(카테고리) 거르기
     if category and category != "전체":
