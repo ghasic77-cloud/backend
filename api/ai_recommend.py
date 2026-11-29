@@ -338,23 +338,3 @@ def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5,
         # 4) AI가 실패하면 기존 추천으로 대신 보여줌
         print(f"AI 추천 오류: {e}")
         return fallback
-
-    # 2) AI에게 후보 30개 중에서 고르게 함
-    try:
-        user = {"region": region, "age": age, "income": income, "year": year}
-        picks = _ask_ai(user, candidates, limit)
-        by_id = {c["id"]: c for c in candidates}
-        data = []
-        for p in picks:
-            c = by_id.get(int(p.get("id", -1)))
-            if c and c not in data:
-                data.append(dict(c, reason=str(p.get("reason", ""))[:80]))
-        if not data:
-            return fallback
-        result = {"ai": True, "data": data[:limit]}
-        _cache_set(key, result)
-        return result
-    except Exception as e:
-        # 3) AI가 실패하면 기존 추천으로 대신 보여줌
-        print(f"AI 추천 오류: {e}")
-        return fallback
