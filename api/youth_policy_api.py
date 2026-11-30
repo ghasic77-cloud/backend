@@ -179,6 +179,8 @@ def get_youth_policies():
             plcy_no = clean(it.get("plcyNo"))
             apply_url = first(it, "aplyUrlAddr", "refUrlAddr1", "refUrlAddr2") \
                 or (DETAIL_URL + plcy_no if plcy_no else None)
+            if apply_url and not apply_url.startswith("http"):
+                apply_url = "https://" + apply_url  # 'www.xxx.kr' → 'https://www.xxx.kr'
             support = first(it, "plcySprtCn")
             description = first(it, "plcyExplnCn") or support
 
