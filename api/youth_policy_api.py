@@ -77,6 +77,18 @@ def region_of(zip_codes):
     return sidos.pop() if len(sidos) == 1 else None
 
 
+def clean_region(agency, region):
+    """'경상북도 청송군 기획감사실' → '경상북도 청송군', '서울특별시 주택실' → '서울특별시'
+    (기관 이름에서 시·도 + 시·군·구까지만 남김)"""
+    words = (agency or "").split()
+    if not words or not re.search(r"(시|도)$", words[0]):
+        return region
+    out = [words[0]]
+    if len(words) > 1 and re.search(r"(시|군|구)$", words[1]):
+        out.append(words[1])
+    return " ".join(out)
+
+
 def category_of(lclsf):
     text = lclsf or ""
     for word, cat in CATEGORY_MAP:
@@ -113,7 +125,7 @@ def get_youth_policies():
     prepare_table(cur)
     conn.commit()
 
-    saved, seen, seen_set = 0, [], set()
+    saved, seen, seen_set, seen_keys = 0, [], set(), set()
     for page in range(1, MAX_PAGES + 1):
         try:
             res = requests.get(URL, params={
@@ -134,13 +146,21 @@ def get_youth_policies():
             if not name:
                 continue
             agency = first(it, "sprvsnInstCdNm", "operInstCdNm", "rgtrInstCdNm")
+            zips = [c for c in (it.get("zipCd") or "").split(",") if c.strip()]
+            nationwide = not zips or len(zips) >= 200
             region = region_of(it.get("zipCd"))
-            # 기관 이름이 그 시·도로 시작하면 (예: '인천광역시 계양구') 시·군·구까지 담기
-            if region and agency and agency.startswith(region[:2]):
-                region = agency
-            # 지역마다 이름이 같은 정책(예: '청년 월세 지원')이 많음 → 기관/지역을 붙여 구분
+            # 지역 정책이면 기관 이름에서 '시·도 시·군·구'만 뽑아서 씀
+            # (시·도가 새로 바뀐 곳(예: 전남광주통합특별시)도 기관 이름으로 잡힘)
+            if not nationwide:
+                region = clean_region(agency, region)
+            # 같은 이름 + 같은 기관 = 완전히 같은 정책 → 건너뜀
+            key = (name, agency)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            # 지역마다 이름이 같은 정책(예: '청년 월세 지원')이 많음 → 지역/기관을 붙여 구분
             if name in seen_set:
-                name = f"{name} ({agency or region or clean(it.get('plcyNo'))})"
+                name = f"{name} ({region or agency or clean(it.get('plcyNo'))})"
             if name in seen_set:
                 continue
             apply_type = {"0057001": "특정기간", "0057002": "상시", "0057003": "마감"} \
