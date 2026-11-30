@@ -4,7 +4,9 @@ from api.welfare_local_api import get_local_welfare
 from api.welfare_central_api import get_central_welfare
 from api.scholarship_api import get_scholarship
 from api.public_service_api import get_public_service
-from api.ai_recommend import ai_recommend, is_other_region, is_scholarship, KOSAF_URL
+from api.youth_policy_api import get_youth_policies
+from api.ai_recommend import (ai_recommend, is_other_region, is_scholarship, KOSAF_URL,
+                             load_subsidies, ensure_columns)
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +37,8 @@ def update_all():
         return
     try:
         print("데이터 수집 시작")
+        get_youth_policies()
+        print("온통청년 완료")
         get_volunteer_posts()
         print("봉사 완료")
         get_local_welfare()
@@ -49,6 +53,11 @@ def update_all():
         print(f"데이터 수집 오류: {e}")
     finally:
         collect_lock.release()
+
+try:
+    ensure_columns()  # 새 컬럼(신청기간 등)이 없으면 만들기
+except Exception as e:
+    print(f"컬럼 준비 오류: {e}")
 
 scheduler = BackgroundScheduler()
 scheduler.add_job(update_all, 'cron', hour=0, minute=0)
@@ -98,15 +107,10 @@ def guess_category(text):
 
 @app.get("/subsidies")
 def get_subsidies(page: int = 1, region: str = "", category: str = "", q: str = "",
-                  size: int = 20):
-    conn = get_connection()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
-    cur.execute(
-        "SELECT id, name, description, apply_url, source, target_region "
-        "FROM subsidies WHERE name IS NOT NULL ORDER BY id")
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
+                  age: int = 0, size: int = 20):
+    # 마감 지난 것·나이 안 맞는 것은 이미 빠져 있음
+    rows = load_subsidies(age)
+    rows.sort(key=lambda r: r["id"])
 
     # 청년과 거리가 먼 것 빼기
     rows = [r for r in rows
@@ -118,7 +122,8 @@ def get_subsidies(page: int = 1, region: str = "", category: str = "", q: str = 
     keys = [w[:2] for w in region.split() if len(w) >= 2]
     for r in rows:
         text = f"{r['name'] or ''} {r['description'] or ''}"
-        r["category"] = guess_category(text)
+        # 온통청년은 자체 분류가 있음, 나머지는 글자로 추측
+        r["category"] = r.get("category") or guess_category(text)
         # 장학재단 데이터는 신청 링크가 비어 있음 → 장학재단 홈페이지로
         if not r["apply_url"] and is_scholarship(r):
             r["apply_url"] = KOSAF_URL
@@ -133,10 +138,11 @@ def get_subsidies(page: int = 1, region: str = "", category: str = "", q: str = 
     if category and category != "전체":
         rows = [r for r in rows if r["category"] == category]
 
-    # 장학금 → 청년·대학 관련 → 우리 지역 → 나머지 순
+    # 장학금 → 청년 정책(온통청년 포함) → 우리 지역 → 마감 가까운 순
+    rows.sort(key=lambda r: r["apply_end"] or "9999-12-31")
     rows.sort(key=lambda r: (
         is_scholarship(r),
-        any(w in (r["name"] or "") for w in YOUTH_WORDS),
+        r["source"] == "온통청년" or any(w in (r["name"] or "") for w in YOUTH_WORDS),
         any(k in f"{r['target_region'] or ''} {r['name'] or ''}" for k in keys),
     ), reverse=True)
 
