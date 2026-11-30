@@ -79,7 +79,8 @@ def is_other_region(row, region: str):
     my_sido, my_sigungu = user_places(region)
     if not my_sido:
         return False
-    title = row["name"] or ""
+    # 온통청년·지자체 데이터는 적용 지역(target_region)이 따로 있어서 같이 봄
+    title = f"{row['name'] or ''} {row.get('target_region') or ''}"
     desc = (row["description"] or "")[:150]
 
     sigungu_in_text = _found(SIGUNGU_BASE, title)
@@ -115,16 +116,52 @@ def is_scholarship(row):
     return row.get("source") == "한국장학재단" or "장학" in (row.get("name") or "")
 
 
-def rule_candidates(region: str, age: int, n: int):
-    """지역이 맞는 것 > 청년 관련 순으로 n개 + 장학금 후보는 따로 꼭 챙김"""
+SUBSIDY_COLUMNS = ("id, name, description, apply_url, source, target_region, "
+                   "apply_start, apply_end, apply_type, support_content, apply_method, "
+                   "documents, min_age, max_age, agency, extra_condition, category")
+
+
+def ensure_columns():
+    """온통청년 수집 전에도 SELECT가 깨지지 않게 컬럼 미리 만들기"""
+    conn = get_connection()
+    cur = conn.cursor()
+    for col, typ in [
+        ("apply_start", "DATE"), ("apply_end", "DATE"), ("apply_type", "TEXT"),
+        ("support_content", "TEXT"), ("apply_method", "TEXT"), ("documents", "TEXT"),
+        ("min_age", "INT"), ("max_age", "INT"), ("agency", "TEXT"),
+        ("extra_condition", "TEXT"), ("category", "TEXT"),
+    ]:
+        cur.execute(f"ALTER TABLE subsidies ADD COLUMN IF NOT EXISTS {col} {typ}")
+    conn.commit()
+    cur.close()
+    conn.close()
+
+
+def load_subsidies(age: int = 0):
+    """지원금 전체 (마감 지난 것·나이 안 맞는 것 제외, 날짜는 글자로)"""
     conn = get_connection()
     cur = conn.cursor(cursor_factory=RealDictCursor)
     cur.execute(
-        "SELECT id, name, description, apply_url, source, target_region "
-        "FROM subsidies WHERE name IS NOT NULL")
+        f"SELECT {SUBSIDY_COLUMNS} FROM subsidies "
+        "WHERE name IS NOT NULL "
+        "  AND (apply_end IS NULL OR apply_end >= (now() AT TIME ZONE 'Asia/Seoul')::date)")
     rows = cur.fetchall()
     cur.close()
     conn.close()
+    result = []
+    for r in rows:
+        if age and ((r["min_age"] and age < r["min_age"]) or (r["max_age"] and age > r["max_age"])):
+            continue
+        for k in ("apply_start", "apply_end"):
+            if r[k] is not None:
+                r[k] = r[k].isoformat()
+        result.append(r)
+    return result
+
+
+def rule_candidates(region: str, age: int, n: int):
+    """지역이 맞는 것 > 청년 관련 순으로 n개 + 장학금 후보는 따로 꼭 챙김"""
+    rows = load_subsidies(age)
 
     keys = region_keywords(region)
     is_youth = 19 <= age <= 34
@@ -133,7 +170,8 @@ def rule_candidates(region: str, age: int, n: int):
     for r in rows:
         text = f"{r['target_region'] or ''} {r['name'] or ''}"
         r["region_match"] = any(k in text for k in keys)
-        r["youth"] = is_youth and ("청년" in text or "대학" in text or "장학" in text)
+        r["youth"] = is_youth and (r["source"] == "온통청년" or "청년" in text
+                                   or "대학" in text or "장학" in text)
         r["student_ok"] = not is_not_for_student(r)
     rows.sort(key=lambda r: (r["region_match"], r["student_ok"], r["youth"]), reverse=True)
 
@@ -197,8 +235,15 @@ def _parse_items(text):
 
 
 def _ask_ai(user, candidates, limit):
+    def info(c):
+        # 온통청년은 지원 내용(금액 등)을 앞에 붙여서 AI가 '무엇을 받는지' 쓸 수 있게
+        text = " ".join(x for x in [c.get("support_content"), c.get("description")] if x)
+        if c.get("apply_end"):
+            text = f"(마감 {c['apply_end']}) " + text
+        return text[:160]
+
     lines = [
-        f"{c['id']} | {c['name']} | {(c['description'] or '')[:120]} | 지역: {c['target_region'] or '전국'}"
+        f"{c['id']} | {c['name']} | {info(c)} | 지역: {c['target_region'] or '전국'}"
         for c in candidates
     ]
     prompt = (
@@ -270,8 +315,8 @@ def ai_recommend(region: str, age: int, income: int, year: int, limit: int = 5,
     """refresh=True: '다시 추천받기' → 캐시 무시하고 새로 고름
     exclude: 방금 보여준 지원금 id들 (보여준 순서대로 "12,34,56")
       → 1등과 장학금은 남기고(최대 2개), 나머지만 새 후보로 교체"""
-    key = (f"v9|{region}|{age}|{income}|{year}|{enrollment}|{housing}|{military}|{limit}")
-    # v9: 프롬프트 바뀌면 숫자 올리기
+    key = (f"v10|{region}|{age}|{income}|{year}|{enrollment}|{housing}|{military}|{limit}")
+    # v10: 프롬프트·데이터 바뀌면 숫자 올리기
 
     # 1) 오늘 이미 같은 조건으로 물어봤으면 저장된 결과 사용 (AI 호출 안 함)
     cached = None
